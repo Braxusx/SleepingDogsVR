@@ -6,6 +6,9 @@
 DevTools=0
 ; Enabled: 1 = VR mod on (default). 0 = mod off, the game runs unmodified on the monitor.
 Enabled=1
+; SkipSettingsAdvice: 1 = don't ask at the start about game settings that are only recommended for VR (window, V-Sync, frame
+; limiter). Settings VR can't start without are always asked about.
+SkipSettingsAdvice=0
 ; --- Headset image ---
 ; per-eye render size (pixels)
 RenderWidth=3072

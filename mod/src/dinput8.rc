@@ -1,0 +1,2 @@
+// common controls 6 for the start-up question box (startup.cpp); resource id 2 = manifest for a dll
+2 24 "dinput8.manifest"

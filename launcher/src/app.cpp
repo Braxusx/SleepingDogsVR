@@ -3,6 +3,7 @@
 // same layout as the Dragon's Dogma VR launcher (sidebar with the emblem, banner art on top, a "Ready to play" card) in a
 // Hong Kong neon look.
 #include "game.h"
+#include "../../common/askbox.h"
 #include "theme.h"
 #include "payload_ids.h"
 #include "imgui.h"
@@ -233,7 +234,7 @@ static void NeedInstall() {
 }
 
 // ---------------------------------------------------------------- Main Menu
-static void ReadyCard() {
+static void ReadyCard(HWND hwnd) {
     const State& s = g_app.state; bool ok = g_app.game.valid && s.installed;
     theme::BeginCard("ready", 22);
     ImDrawList* dl = ImGui::GetWindowDrawList(); float W = ImGui::GetContentRegionAvail().x;
@@ -264,20 +265,20 @@ static void ReadyCard() {
     }
     {   // 0.8.1: the game's own settings the VR mod needs
         const GameConfig& gc = g_app.cfg;
-        if (gc.found && !gc.issues.empty()) {
-            theme::Dot(theme::Warn()); ImGui::PushFont(theme::g_fonts.bold); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Warn()), "Game settings need a change for VR"); ImGui::PopFont();
+        if (gc.checked && !gc.issues.empty()) {
+            theme::Dot(theme::Warn()); ImGui::PushFont(theme::g_fonts.bold); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Warn()), gc.required ? "VR can't start with the game's current settings" : "Game settings need a change for VR"); ImGui::PopFont();
             for (const auto& i : gc.issues) theme::Bullet(i.c_str());
+            if (gc.missing) theme::Wrapped("That is normal when the game has never been started before. The button creates them with the right values for VR.", theme::Muted());
             if (theme::Button("Fix game settings", true, !g_app.running && !g_app.busy)) {
                 std::string err;
-                if (FixGameConfig(g_app.game, err)) { Notice("Game settings fixed: 3D on, 1920 x 1080 window, V-Sync and frame limiter off. A backup of DisplaySettings.xml was kept.", theme::Good()); g_app.cfg = CheckGameConfig(g_app.game); }
+                if (FixGameConfig(g_app.game, err)) { Notice("Game settings fixed: 3D on, 1920 x 1080 window, V-Sync and frame limiter off. Checked in the game folder.", theme::Good()); g_app.cfg = CheckGameConfig(g_app.game); }
                 else Notice(err, theme::Bad());
             }
             if (g_app.running) { ImGui::SameLine(); theme::Wrapped("Close the game to fix them.", theme::Muted()); }
             ImGui::Dummy(ImVec2(W, 6 * g_s));
         } else {
             ImGui::PushFont(theme::g_fonts.small);
-            if (gc.found) { theme::Dot(theme::Good()); theme::Wrapped("Game settings OK: 3D on, 1920 x 1080 window, V-Sync and frame limiter off.", theme::Muted()); }
-            else { theme::Dot(theme::Muted()); theme::Wrapped("The launcher checks the game's display settings once the game has run for the first time.", theme::Muted()); }
+            if (gc.checked) { theme::Dot(theme::Good()); theme::Wrapped("Game settings OK: 3D on, 1920 x 1080 window, V-Sync and frame limiter off.", theme::Muted()); }
             ImGui::PopFont();
             ImGui::Dummy(ImVec2(W, 4 * g_s));
         }
@@ -285,8 +286,17 @@ static void ReadyCard() {
     float bw = 170 * g_s; ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (W - bw) * 0.5f - 11 * g_s);
     bool can = ok && !g_app.busy && !g_app.running;
     if (theme::PlayButton(g_app.running ? "RUNNING" : "PLAY", can, bw)) {
-        std::string err;
-        if (Launch(g_app.game, err)) { Notice("Starting Sleeping Dogs VR... Put your headset on.", theme::Good()); g_app.running = true; }
+        std::string err; bool go = true;
+        g_app.cfg = CheckGameConfig(g_app.game);
+        if (g_app.cfg.required) {   // 0.8.9: VR can't start like this - say so before the game opens
+            std::wstring t; for (const auto& i : g_app.cfg.issues) t += L"\x2022  " + Widen(i) + L"\n";
+            int a = askbox::Ask(hwnd, nullptr, L"Sleeping Dogs VR", L"VR can't start with the game's current settings", t, { { 101, L"Fix and play" }, { 102, L"Play anyway" }, { 103, L"Cancel" } }, 101, 103);
+            Log("play: settings need a fix, player chose %s", a == 101 ? "Fix and play" : a == 102 ? "Play anyway" : "Cancel");
+            if (a == 101) { go = FixGameConfig(g_app.game, err); g_app.cfg = CheckGameConfig(g_app.game); if (!go) Notice(err, theme::Bad()); }
+            else go = a == 102;
+        }
+        if (!go) {}
+        else if (Launch(g_app.game, err)) { Notice("Starting Sleeping Dogs VR... Put your headset on.", theme::Good()); g_app.running = true; }
         else Notice(err, theme::Bad());
     }
     theme::EndCard();
@@ -404,7 +414,7 @@ static void PageMainDraw(HWND hwnd) {
     ImGui::SameLine(); ImGui::AlignTextToFramePadding(); theme::Wrapped("A shortcut to this launcher on your desktop.", theme::Muted());
     theme::EndCard();
     ImGui::Dummy(ImVec2(1, 10 * g_s));
-    ReadyCard();
+    ReadyCard(hwnd);
     ImGui::Dummy(ImVec2(1, 24 * g_s));
     (void)W;
     ImGui::PopTextWrapPos(); ImGui::Unindent(34 * g_s);
@@ -463,7 +473,7 @@ static void PageSettingsDraw() {
         dlss = Get(L"Dlss", L"0") != L"0";
         if (dlss != was) {
             g_app.cfg = CheckGameConfig(g_app.game);
-            if (dlss && g_app.cfg.found && !g_app.cfg.issues.empty() && !g_app.running) { std::string err; if (FixGameConfig(g_app.game, err)) { Notice("Saved. The game's own anti-aliasing was switched off for DLSS.", theme::Good()); g_app.cfg = CheckGameConfig(g_app.game); } }
+            if (dlss && g_app.cfg.checked && !g_app.cfg.issues.empty() && !g_app.running) { std::string err; if (FixGameConfig(g_app.game, err)) { Notice("Saved. The game's own anti-aliasing was switched off for DLSS.", theme::Good()); g_app.cfg = CheckGameConfig(g_app.game); } }
         }
     }
     ComboRow("DLSS mode", nullptr, L"DlssQuality", L"0", kQuality, 5, Installed() && dlss);

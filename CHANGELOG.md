@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.9
+
+- **The game says what is wrong when VR can't start, and fixes it.** Before the game opens, the mod now checks the game's own
+  display settings. When Stereo 3D is off, or the settings file is missing or damaged, VR could not start and the player was
+  left with a black window and no message. Now a question box says so, and **Fix and start** puts it right in the same start.
+- **No need to run the game once without the mod first.** When the game has never been started, the settings are created with
+  the right values for VR.
+- Fullscreen, V-Sync, the frame limiter and the window size are pointed out as recommendations, with *Don't ask again*
+  (`SkipSettingsAdvice` in `sdvr.ini`).
+- A missing, damaged or 32-bit OpenXR runtime is named before the game starts.
+- Launcher: a missing or damaged settings file is shown as a problem with the *Fix game settings* button, and *Play* asks
+  before starting a game in which VR can't work. A fix is only reported after the file has been read back.
+- Mod build 148.
+
 ## 0.8.8
 
 - **Fix for double vision on Meta's own VR runtime (Meta Quest Link / the Oculus app).** The 3D world appeared doubled

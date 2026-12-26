@@ -14,6 +14,7 @@ CXXFLAGS="-O2 -std=c++17 -fno-threadsafe-statics -Wall -Wno-unused-function -Isr
 for f in src/*.cpp; do
   $TC/x86_64-w64-mingw32-clang++ $CXXFLAGS -c $f -o $OUT/obj/$(basename $f).o
 done
+$TC/x86_64-w64-mingw32-windres -I src src/dinput8.rc -O coff -o $OUT/obj/dinput8.res   # 148: manifest for the start-up question box
 # NOTE: clang drops __try/__except around plain memory reads (SPatch's SafeRead); -Xclang -fasync-exceptions would keep them
 # but crashes the compiler on files that also use C++ try. SdvrBridge.cpp installs a handler that covers those reads instead.
 # SPatch (GPLv3, by xowny) - its own dll (sdvr_spatch.dll) with its own MinHook; only recompiled when a source is newer than its object
@@ -23,7 +24,7 @@ for f in src/spatch/*.cpp; do
   o=$OUT/obj/sp/sp_$(basename $f).o
   [ $o -nt $f ] || $TC/x86_64-w64-mingw32-clang++ $SPFLAGS -c $f -o $o
 done
-$TC/x86_64-w64-mingw32-clang++ -shared -s -o $OUT/dinput8_$N.dll $OUT/obj/*.cpp.o $OUT/obj/*.c.o src/dinput8.def \
+$TC/x86_64-w64-mingw32-clang++ -shared -s -o $OUT/dinput8_$N.dll $OUT/obj/*.cpp.o $OUT/obj/*.c.o $OUT/obj/dinput8.res src/dinput8.def \
   $NGX/sdk/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib -L$NGX/dummy -static -ladvapi32 -lcrypt32 -lbcrypt -lpsapi -lshlwapi -luser32 -ld3d11 -ldxgi -luuid -Wl,--kill-at
 $TC/x86_64-w64-mingw32-clang++ -shared -s -o $OUT/sdvr_spatch_$N.dll $OUT/obj/sp/*.o $OUT/obj/*.c.o \
   -static -ladvapi32 -lcrypt32 -lbcrypt -lpsapi -lshlwapi -luser32 -ld3d11 -ldxgi -luuid -Wl,--kill-at

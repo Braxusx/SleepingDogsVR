@@ -1,5 +1,6 @@
 // game.cpp - see game.h
 #include "game.h"
+#include "../../common/gameconfig.h"
 #include "zip.h"
 #include "payload_ids.h"
 #define MINIZ_NO_STDIO
@@ -258,52 +259,20 @@ static std::wstring GameConfigPath(const Game& g) {
     if (g.store == StoreGog) return Exists(b) || !Exists(a) ? b : a;
     return Exists(a) || !Exists(b) ? a : b;
 }
-static bool XmlGet(const std::string& x, const char* tag, std::string& v) {
-    std::string o = std::string("<") + tag + ">", c = std::string("</") + tag + ">";
-    size_t a = x.find(o); if (a == std::string::npos) return false;
-    size_t b = x.find(c, a); if (b == std::string::npos) return false;
-    v = x.substr(a + o.size(), b - a - o.size()); return true;
-}
-static void XmlSet(std::string& x, const char* tag, const char* v) {
-    std::string o = std::string("<") + tag + ">", c = std::string("</") + tag + ">";
-    size_t a = x.find(o), b = a == std::string::npos ? a : x.find(c, a);
-    if (b != std::string::npos) { x.replace(a + o.size(), b - a - o.size(), v); return; }
-    size_t e = x.rfind("</DisplaySettings>"); if (e == std::string::npos) return;
-    x.insert(e, "\t" + o + v + c + "\r\n");
-}
 static bool DlssOn(const Game& g) { return IniGet(g, L"Dlss", L"0") != L"0"; }
-struct CfgWant { const char* tag; const char* want; const char* text; };
-static const CfgWant kWant[] = {
-    { "Stereo3D", "1", "Stereoscopic 3D is off (the VR mod needs it on)" },
-    { "Fullscreen", "0", "The game is set to fullscreen (needs windowed)" },
-    { "VSync", "0", "V-Sync is on (needs off)" },
-    { "FPSLimiter", "0", "The frame rate limiter is on (needs off)" },
-    { "ResolutionWidth", "1920", "The game window isn't 1920 x 1080" },
-    { "ResolutionHeight", "1080", nullptr },
-};
+// 0.8.9: the checks and the fix are shared with the mod's own start-up check (common/gameconfig.h)
 GameConfig CheckGameConfig(const Game& g) {
-    GameConfig c; std::string x;
-    if (!g.valid || !ReadFileAll(GameConfigPath(g), x, 1 << 20) || x.find("<DisplaySettings>") == std::string::npos) return c;
-    c.found = true; std::string v;
-    bool res = false;
-    for (const auto& w : kWant) if (!XmlGet(x, w.tag, v) || v != w.want) {
-        if (!strncmp(w.tag, "Resolution", 10)) { if (!res) c.issues.push_back(kWant[4].text); res = true; }
-        else c.issues.push_back(w.text);
-    }
-    if (DlssOn(g) && XmlGet(x, "AAQuality", v) && v != "0") c.issues.push_back("The game's own anti-aliasing is on (needs off while DLSS is used)");
+    GameConfig c; if (!g.valid) return c;
+    gamecfg::Result r = gamecfg::Check(GameConfigPath(g), DlssOn(g));
+    c.checked = true; c.missing = r.state == gamecfg::FileMissing; c.required = r.Required();
+    for (const auto& i : r.issues) c.issues.push_back(i.text);
     return c;
 }
 bool FixGameConfig(const Game& g, std::string& err) {
     if (GameRunning()) { err = "Close the game first; it rewrites its settings when it quits."; return false; }
-    std::wstring p = GameConfigPath(g); std::string x;
-    if (!ReadFileAll(p, x, 1 << 20) || x.find("<DisplaySettings>") == std::string::npos) { err = "The game's DisplaySettings.xml wasn't found. Start the game once without the VR mod, then try again."; return false; }
-    std::wstring bak = p.substr(0, p.size() - 4) + L"_before_vr_mod.xml";
-    if (!Exists(bak) && !CopyFileW(p.c_str(), bak.c_str(), TRUE)) { err = "Couldn't back up DisplaySettings.xml: " + ErrText(GetLastError()); return false; }
-    for (const auto& w : kWant) XmlSet(x, w.tag, w.want);
-    if (DlssOn(g)) XmlSet(x, "AAQuality", "0");
-    DWORD e = WriteAtomic(p, x.data(), x.size());
-    if (e) { err = "Couldn't write DisplaySettings.xml: " + ErrText(e); return false; }
-    Log("game settings fixed in %s (backup %s)", Narrow(p).c_str(), Narrow(bak).c_str());
+    std::wstring p = GameConfigPath(g); std::string did;
+    if (!gamecfg::Fix(p, DlssOn(g), err, did)) { Log("game settings: %s", err.c_str()); return false; }
+    Log("game settings fixed and verified in %s (%s)", Narrow(p).c_str(), did.c_str());
     return true;
 }
 

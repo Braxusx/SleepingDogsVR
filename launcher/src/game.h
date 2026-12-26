@@ -66,10 +66,12 @@ std::wstring CollectLogs(const Game& g, std::string& err);
 
 // the game's own settings the VR mod needs (game folder\data\DisplaySettings.xml)
 struct GameConfig {
-    bool found = false;               // the game has written its settings (it has run at least once)
+    bool checked = false;             // a game folder was there to look at
+    bool missing = false;             // the game has never written its settings (never started before)
+    bool required = false;            // something VR can't start without is among the issues
     std::vector<std::string> issues;  // what is set wrong, in plain words
 };
 GameConfig CheckGameConfig(const Game& g);
-bool FixGameConfig(const Game& g, std::string& err);   // 3D on, 1920 x 1080 window, V-Sync and frame limiter off, game AA off with DLSS (backs up once)
+bool FixGameConfig(const Game& g, std::string& err);   // 3D on, 1920 x 1080 window, V-Sync and frame limiter off, game AA off with DLSS (backs up once; makes the file when there is none)
 
 } // namespace sdvr

@@ -25,7 +25,8 @@ void EyeCheckArm(); bool EyeCheckDone(); void EyeCheckHud(ID3D11DeviceContext* c
 void EyeCapInit(const wchar_t* dir); void EyeCapBurst(); void EyeCapRequest(); void EyeCapArmHud(); void EyeCapHud(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex);
 
 #include "crumb.h"
-#define SDVR_BUILD "147"
+void StartupCheckInstall(uintptr_t base, HMODULE self, const wchar_t* dir, const wchar_t* ini);   // 148: startup.cpp
+#define SDVR_BUILD "148"
 
 static HMODULE g_self;
 static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH];
@@ -1513,6 +1514,7 @@ static void Init() {
     InputBlockInstall();
     CrashLogInstall();
     CrumbReportPrevious(); DiagStart(g_ini);
+    StartupCheckInstall(g_base, g_self, g_dir, g_ini);   // 148: missing / wrong game settings and a missing OpenXR runtime, with a Fix button
     PatchWindowed();
     PatchRenderSize();
     {   // build 007: the game's stereo stage rebuilds the render view from the camera only for eye 1 (+0x595fa:
