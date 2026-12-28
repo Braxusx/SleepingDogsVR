@@ -26,7 +26,7 @@ void EyeCapInit(const wchar_t* dir); void EyeCapBurst(); void EyeCapRequest(); v
 
 #include "crumb.h"
 void StartupCheckInstall(uintptr_t base, HMODULE self, const wchar_t* dir, const wchar_t* ini);   // 148: startup.cpp
-#define SDVR_BUILD "148"
+#define SDVR_BUILD "149"
 
 static HMODULE g_self;
 static wchar_t g_dir[MAX_PATH], g_ini[MAX_PATH];

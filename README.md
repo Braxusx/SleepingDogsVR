@@ -22,8 +22,8 @@ tracking, best played seated with a gamepad.
 
 ### Install
 1. Run `SleepingDogsVR-Launcher.exe`. It finds the game (or use Browse).
-2. Press **Install VR mod**, then **Fix game settings** if the launcher asks for it.
-3. Start your headset's PC app, then press **PLAY**.
+2. Connect your headset to your PC (Virtual Desktop, SteamVR or Meta Quest Link).
+3. Click the big red button. It installs the mod, puts the game's settings right and starts the game. Then put your headset on.
 
 Uninstall from the same launcher; your save games are not touched.
 

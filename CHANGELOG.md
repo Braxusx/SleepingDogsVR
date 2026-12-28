@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+- **One click to play.** The launcher's big red button now sits at the top, right under the banner. It installs the mod, repairs
+  missing or old files, puts the game's settings right and starts the game. *Fix game settings* is no longer a separate step.
+- **Messages for people new to VR mods.** Every message says what was found and what to do, step by step. After *Fix and start
+  the game* the game starts by itself; Play doesn't have to be pressed again.
+- **Headset not connected?** The game says so and explains how to connect it. It goes into VR by itself once the headset is found,
+  and the message closes. When VR really can't start, a message says that too.
+- A missing DLSS or SPatch file is named before the game starts (`SkipFileAdvice` in `sdvr.ini` turns that off).
+- When the active OpenXR runtime is missing or damaged, another installed one is used instead.
+- When the program behind the headset isn't running yet, the mod keeps trying for two minutes instead of giving up at once.
+- *Collect logs* also lists the mod's files, the runtime check and the game settings.
+- Mod build 149.
+
 ## 0.8.9
 
 - **The game says what is wrong when VR can't start, and fixes it.** Before the game opens, the mod now checks the game's own

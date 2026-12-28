@@ -4,6 +4,7 @@
 // Hong Kong neon look.
 #include "game.h"
 #include "../../common/askbox.h"
+#include "../../common/vrhelp.h"
 #include "theme.h"
 #include "payload_ids.h"
 #include "imgui.h"
@@ -78,7 +79,8 @@ struct App {
     Game game; State state; bool running = false; GameConfig cfg;   // 0.8.1: the game's own settings
     Runtime runtime;
     std::atomic<bool> busy{ false }; std::string busyText; std::mutex mx; bool haveReport = false; Report report; Report pending; bool pendingReady = false;
-    bool confirmUninstall = false, deleteIni = false;
+    bool confirmUninstall = false, deleteIni = false, playAfter = false, playNow = false;   // playAfter: start the game once the install is done
+    ULONGLONG startedAt = 0;   // the game was asked for, Steam may need a while
     std::string notice; ImU32 noticeCol = 0; double noticeAt = 0;
     float scrollReset = -1;
 } g_app;
@@ -111,11 +113,54 @@ static void StartOp(const char* op, bool deleteIni) {
         CoUninitialize();
     }).detach();
 }
-static void PollWorker() {
-    std::lock_guard<std::mutex> l(g_app.mx);
-    if (!g_app.pendingReady) return;
-    g_app.pendingReady = false; g_app.report = g_app.pending; g_app.haveReport = true;
+// 0.9.0: the big button. It finds what would keep VR from working, puts it right and starts the game: one click, nothing to repeat.
+static const wchar_t* kTitle = L"Sleeping Dogs VR";
+static bool Starting() { return !g_app.running && g_app.startedAt && GetTickCount64() - g_app.startedAt < 25000; }
+static void Play(HWND hwnd) {
+    Refresh();
+    if (!g_app.game.valid || g_app.busy || g_app.running) return;
+    if (!g_app.state.installed) { Log("play: not installed yet, installing first"); g_app.playAfter = true; StartOp("install", false); return; }
+    const State& s = g_app.state; bool repair = s.outdated || s.incomplete; std::wstring failed;
+    while (repair || !g_app.cfg.issues.empty()) {
+        std::wstring t = L"What was found:\n";
+        if (s.incomplete) { t += L"\x2022  Some of the VR mod's files are missing or damaged:"; for (const auto& m : s.missing) t += L"\n        " + Widen(m); t += L"\n"; }
+        else if (s.outdated) t += L"\x2022  The VR mod in the game folder isn't the version of this launcher.\n";
+        for (const auto& i : g_app.cfg.issues) t += L"\x2022  " + Widen(i) + L"\n";
+        if (failed.empty()) {
+            t += L"\nWhat to do:\n\n1.  Click \"Fix and play\". Everything above is put right for you. Your VR settings and save games are kept.";
+            if (repair && s.needsElevation) t += L" Windows will ask for permission once: click Yes.";
+            t += L"\n\n2.  The game then starts by itself. You don't have to click PLAY again.\n\n3.  Put your headset on.";
+        } else t += L"\nThe fix didn't work:\n" + failed;
+        int a = askbox::Ask(hwnd, nullptr, kTitle, L"A few things need fixing before you play", t, { { 101, failed.empty() ? L"Fix and play" : L"Try again" }, { 102, L"Play anyway" }, { 103, L"Cancel" } }, 101, 103);
+        Log("play: repair %d, %u game settings to fix, player chose %s", repair, (unsigned)g_app.cfg.issues.size(), a == 101 ? "Fix and play" : a == 102 ? "Play anyway" : "Cancel");
+        if (a == 103) return;
+        if (a == 102) break;
+        std::string err; failed.clear();
+        if (!g_app.cfg.issues.empty() && !FixGameConfig(g_app.game, err)) failed = Widen(err);
+        g_app.cfg = CheckGameConfig(g_app.game);
+        if (failed.empty() && repair) { g_app.playAfter = true; StartOp("install", false); return; }
+    }
+    for (;;) {
+        vrhelp::RuntimeState r = vrhelp::CheckRuntime(IniGet(g_app.game, L"XrRuntimeJson", L"")); if (r.ok || !r.use.json.empty()) break;
+        int a = askbox::Ask(hwnd, nullptr, kTitle, L"This PC isn't ready for VR yet", L"No program that connects a VR headset was found. (The game looks for an \"OpenXR runtime\".)\n\nWhat to do:\n\n" + vrhelp::RuntimeSteps(),
+                            { { 101, L"Check again" }, { 102, L"Play anyway" }, { 103, L"Cancel" } }, 101, 103);
+        if (a == 103) return;
+        if (a == 102) break;
+    }
+    std::string err;
+    if (Launch(g_app.game, err)) { Notice("Sleeping Dogs is starting. This can take a moment. Put your headset on now.", theme::Good()); g_app.startedAt = GetTickCount64(); }
+    else askbox::Ask(hwnd, nullptr, kTitle, L"The game couldn't be started", Widen(err), { { 101, L"OK" } }, 101, 101);
+}
+static void PollWorker(HWND hwnd) {
+    {   std::lock_guard<std::mutex> l(g_app.mx);
+        if (!g_app.pendingReady) return;
+        g_app.pendingReady = false; g_app.report = g_app.pending; g_app.haveReport = true; }
     Refresh(); g_framesPending = 3;
+    if (!g_app.playAfter) return;
+    g_app.playAfter = false;
+    if (g_app.report.ok) { Play(hwnd); return; }
+    std::wstring t; for (const auto& l : g_app.report.lines) if (l.size() > 2 && l[0] == 'x') t += L"\x2022  " + Widen(l.substr(2)) + L"\n";
+    askbox::Ask(hwnd, nullptr, kTitle, L"The VR mod couldn't be installed", t + L"\nThe game wasn't started. Put this right, then click the red button again.", { { 101, L"OK" } }, 101, 101);
 }
 static void BrowseForGame(HWND hwnd) {
     IFileOpenDialog* d = nullptr;
@@ -235,22 +280,27 @@ static void NeedInstall() {
 
 // ---------------------------------------------------------------- Main Menu
 static void ReadyCard(HWND hwnd) {
-    const State& s = g_app.state; bool ok = g_app.game.valid && s.installed;
+    const State& s = g_app.state; bool ok = g_app.game.valid && s.installed; const bool fix = ok && (!g_app.cfg.issues.empty() || s.outdated || s.incomplete);
     theme::BeginCard("ready", 22);
     ImDrawList* dl = ImGui::GetWindowDrawList(); float W = ImGui::GetContentRegionAvail().x;
-    {   const char* t = !g_app.game.valid ? "GAME NOT FOUND" : !s.installed ? "INSTALL REQUIRED" : g_app.running ? "NOW PLAYING" : "READY TO PLAY";
+    {   const char* t = !g_app.game.valid ? "GAME NOT FOUND" : !s.installed ? "INSTALL REQUIRED" : g_app.running ? "NOW PLAYING" : fix ? "ALMOST READY" : "READY TO PLAY";
         ImFont* f = theme::g_fonts.capsLg; float sp = 2.0f * g_s, tw = theme::SpacedCapsWidth(f, t, sp);
         ImVec2 c = ImGui::GetCursorScreenPos(); theme::SpacedCaps(dl, f, ImVec2(c.x + (W - tw) * 0.5f, c.y), ok ? theme::Teal() : theme::Warn(), t, sp);
-        ImGui::Dummy(ImVec2(W, f->FontSize + 10 * g_s)); }
-    {   // progress-style bar: how ready the setup is (game found, mod installed, runtime present)
-        int steps = (g_app.game.valid ? 1 : 0) + (s.installed && !s.outdated ? 1 : 0) + (g_app.runtime.found ? 1 : 0);
-        float frac = steps / 3.0f; ImVec2 c = ImGui::GetCursorScreenPos(); float h = 6 * g_s;
-        dl->AddRectFilled(c, ImVec2(c.x + W, c.y + h), IM_COL32(40, 44, 60, 255), h);
-        if (frac > 0) dl->AddRectFilled(c, ImVec2(c.x + W * frac, c.y + h), theme::Gold(), h);
+        ImGui::Dummy(ImVec2(W, f->FontSize + 14 * g_s)); }
+    {   // 0.9.0: the button comes first, right under the banner: nobody has to scroll for it
+        const char* label = g_app.running ? "RUNNING" : Starting() ? "STARTING..." : g_app.game.valid && !s.installed ? "INSTALL AND PLAY" : fix ? "FIX AND PLAY" : "PLAY";
+        float bw = std::min(420 * g_s, W - 22 * g_s); ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (W - bw) * 0.5f - 11 * g_s);
+        if (theme::PlayButton(label, g_app.game.valid && !g_app.busy && !g_app.running && !Starting(), bw)) g_app.playNow = true;
+        ImGui::Dummy(ImVec2(W, 14 * g_s)); }
+    {   // progress-style bar: how ready the setup is (game found, mod installed, runtime present, game settings)
+        int steps = (g_app.game.valid ? 1 : 0) + (s.installed && !s.outdated && !s.incomplete ? 1 : 0) + (g_app.runtime.found ? 1 : 0) + (g_app.game.valid && g_app.cfg.issues.empty() ? 1 : 0);
+        float frac = steps / 4.0f; ImVec2 c = ImGui::GetCursorScreenPos(); float h = 6 * g_s; const float bar = W - 22 * g_s;
+        dl->AddRectFilled(c, ImVec2(c.x + bar, c.y + h), IM_COL32(40, 44, 60, 255), h);
+        if (frac > 0) dl->AddRectFilled(c, ImVec2(c.x + bar * frac, c.y + h), theme::Gold(), h);
         ImGui::Dummy(ImVec2(W, h + 4 * g_s));
         char l[64]; snprintf(l, sizeof l, "%d%%", (int)std::round(frac * 100));
         ImGui::PushFont(theme::g_fonts.bold); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Gold()), "%s", l); ImGui::PopFont();
-        ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Muted()), "%s", !g_app.game.valid ? "Game folder needed" : !s.installed ? "VR mod not installed" : s.outdated ? "Update available: Reinstall" : ("Sleeping Dogs VR " + std::string(kModVersion)).c_str());
+        ImGui::SameLine(); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Muted()), "%s", !g_app.game.valid ? "Game folder needed" : !s.installed ? "VR mod not installed" : s.outdated ? "Update available" : ("Sleeping Dogs VR " + std::string(kModVersion)).c_str());
         std::string rt = g_app.runtime.found ? "Runtime: " + g_app.runtime.name : "No OpenXR runtime";
         float rw = ImGui::CalcTextSize(rt.c_str()).x; ImGui::SameLine(ImGui::GetCursorPosX() + 0); ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - rw - 22 * g_s));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Muted()), "%s", rt.c_str());
@@ -259,45 +309,25 @@ static void ReadyCard(HWND hwnd) {
         ImVec2 c = ImGui::GetCursorScreenPos(); float h = ImGui::GetTextLineHeight() + 14 * g_s;
         dl->AddRectFilled(c, ImVec2(c.x + W - 22 * g_s, c.y + h), IM_COL32(16, 18, 28, 255), 4 * g_s); dl->AddRectFilled(c, ImVec2(c.x + 2.5f * g_s, c.y + h), theme::Gold());
         ImGui::PushFont(theme::g_fonts.small);
-        dl->AddText(ImVec2(c.x + 14 * g_s, c.y + (h - ImGui::GetTextLineHeight()) * 0.5f), theme::Muted(), "Requires: a PC VR headset with an OpenXR runtime  \xe2\x80\xa2  gamepad recommended  \xe2\x80\xa2  NVIDIA RTX for DLSS (optional)");
+        dl->AddText(ImVec2(c.x + 14 * g_s, c.y + (h - ImGui::GetTextLineHeight()) * 0.5f), theme::Muted(), g_app.game.valid ? "How to play:  1. Connect your headset to this PC   2. Click the red button   3. Put your headset on" : "Requires: a PC VR headset with an OpenXR runtime  \xe2\x80\xa2  gamepad recommended  \xe2\x80\xa2  NVIDIA RTX for DLSS (optional)");
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(W, h + 8 * g_s));
     }
     {   // 0.8.1: the game's own settings the VR mod needs
-        const GameConfig& gc = g_app.cfg;
-        if (gc.checked && !gc.issues.empty()) {
-            theme::Dot(theme::Warn()); ImGui::PushFont(theme::g_fonts.bold); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Warn()), gc.required ? "VR can't start with the game's current settings" : "Game settings need a change for VR"); ImGui::PopFont();
+        const GameConfig& gc = g_app.cfg; const bool files = ok && (s.outdated || s.incomplete);
+        if (!g_app.game.valid) {
+            theme::Dot(theme::Warn()); theme::Wrapped("The game wasn't found on this PC. Scroll down to GAME FOLDERS, click Browse and choose the folder with SDHDShip.exe in it.", theme::Text());
+            ImGui::Dummy(ImVec2(W, 4 * g_s));
+        } else if (!gc.issues.empty() || files) {
+            theme::Dot(theme::Warn()); ImGui::PushFont(theme::g_fonts.bold); ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::Warn()), "A few things need fixing. Click the red button: it fixes them and starts the game."); ImGui::PopFont();
+            if (files) theme::Bullet(s.incomplete ? "Some of the VR mod's files are missing or damaged." : "The VR mod in the game folder isn't the version of this launcher.");
             for (const auto& i : gc.issues) theme::Bullet(i.c_str());
-            if (gc.missing) theme::Wrapped("That is normal when the game has never been started before. The button creates them with the right values for VR.", theme::Muted());
-            if (theme::Button("Fix game settings", true, !g_app.running && !g_app.busy)) {
-                std::string err;
-                if (FixGameConfig(g_app.game, err)) { Notice("Game settings fixed: 3D on, 1920 x 1080 window, V-Sync and frame limiter off. Checked in the game folder.", theme::Good()); g_app.cfg = CheckGameConfig(g_app.game); }
-                else Notice(err, theme::Bad());
-            }
-            if (g_app.running) { ImGui::SameLine(); theme::Wrapped("Close the game to fix them.", theme::Muted()); }
+            if (g_app.running) theme::Wrapped("Close the game first.", theme::Muted());
             ImGui::Dummy(ImVec2(W, 6 * g_s));
         } else {
-            ImGui::PushFont(theme::g_fonts.small);
-            if (gc.checked) { theme::Dot(theme::Good()); theme::Wrapped("Game settings OK: 3D on, 1920 x 1080 window, V-Sync and frame limiter off.", theme::Muted()); }
-            ImGui::PopFont();
+            ImGui::PushFont(theme::g_fonts.small); theme::Dot(theme::Good()); theme::Wrapped("The game's settings are right for VR.", theme::Muted()); ImGui::PopFont();
             ImGui::Dummy(ImVec2(W, 4 * g_s));
         }
-    }
-    float bw = 170 * g_s; ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (W - bw) * 0.5f - 11 * g_s);
-    bool can = ok && !g_app.busy && !g_app.running;
-    if (theme::PlayButton(g_app.running ? "RUNNING" : "PLAY", can, bw)) {
-        std::string err; bool go = true;
-        g_app.cfg = CheckGameConfig(g_app.game);
-        if (g_app.cfg.required) {   // 0.8.9: VR can't start like this - say so before the game opens
-            std::wstring t; for (const auto& i : g_app.cfg.issues) t += L"\x2022  " + Widen(i) + L"\n";
-            int a = askbox::Ask(hwnd, nullptr, L"Sleeping Dogs VR", L"VR can't start with the game's current settings", t, { { 101, L"Fix and play" }, { 102, L"Play anyway" }, { 103, L"Cancel" } }, 101, 103);
-            Log("play: settings need a fix, player chose %s", a == 101 ? "Fix and play" : a == 102 ? "Play anyway" : "Cancel");
-            if (a == 101) { go = FixGameConfig(g_app.game, err); g_app.cfg = CheckGameConfig(g_app.game); if (!go) Notice(err, theme::Bad()); }
-            else go = a == 102;
-        }
-        if (!go) {}
-        else if (Launch(g_app.game, err)) { Notice("Starting Sleeping Dogs VR... Put your headset on.", theme::Good()); g_app.running = true; }
-        else Notice(err, theme::Bad());
     }
     theme::EndCard();
 }
@@ -306,6 +336,8 @@ static void PageMainDraw(HWND hwnd) {
     ImGui::Dummy(ImVec2(1, 4 * g_s));
     ImGui::Indent(34 * g_s); ImGui::PushTextWrapPos(ImGui::GetContentRegionMax().x - 34 * g_s);
     float W = ImGui::GetContentRegionMax().x - 34 * g_s - ImGui::GetCursorPosX();
+    ReadyCard(hwnd);
+    ImGui::Dummy(ImVec2(1, 10 * g_s));
 #ifdef SDVR_DIAGNOSTIC
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 196, 70, 255)));
     ImGui::TextWrapped("DIAGNOSTIC BUILD. The mod plays the same as the normal release, and records extra detail for tracking down crashes and freezes. "
@@ -414,7 +446,6 @@ static void PageMainDraw(HWND hwnd) {
     ImGui::SameLine(); ImGui::AlignTextToFramePadding(); theme::Wrapped("A shortcut to this launcher on your desktop.", theme::Muted());
     theme::EndCard();
     ImGui::Dummy(ImVec2(1, 10 * g_s));
-    ReadyCard(hwnd);
     ImGui::Dummy(ImVec2(1, 24 * g_s));
     (void)W;
     ImGui::PopTextWrapPos(); ImGui::Unindent(34 * g_s);
@@ -797,8 +828,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); if (msg.message == WM_QUIT) done = true; }
         if (done) break;
         if (IsIconic(hwnd)) continue;
-        if (GetTickCount64() > nextPoll) { bool run = GameRunning(); if (run != g_app.running) { g_app.running = run; if (!run) Refresh(); g_framesPending = 3; } nextPoll = GetTickCount64() + 1000.0; }
-        PollWorker();
+        if (GetTickCount64() > nextPoll) { bool run = GameRunning(); if (run != g_app.running) { g_app.running = run; if (!run) Refresh(); g_framesPending = 3; } if (g_app.startedAt) { g_framesPending = 3; if (run || !Starting()) g_app.startedAt = 0; } nextPoll = GetTickCount64() + 1000.0; }
+        PollWorker(hwnd);
         if (g_resizeW) { if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; } g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0); g_resizeW = g_resizeH = 0; CreateRT(); }
         if (g_fontsDirty) { g_fontsDirty = false; ImGui_ImplDX11_InvalidateDeviceObjects(); theme::LoadFonts(g_scale); theme::ApplyStyle(g_scale); ImGui_ImplDX11_CreateDeviceObjects(); }
         if (g_framesPending <= 0 && !g_app.busy) continue;
@@ -810,6 +841,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr); g_ctx->ClearRenderTargetView(g_rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_swap->Present(1, 0);
+        if (g_app.playNow) { g_app.playNow = false; Play(hwnd); g_framesPending = 3; }   // outside the frame: it may ask something
     }
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     if (g_rtv) g_rtv->Release(); if (g_swap) g_swap->Release(); if (g_ctx) g_ctx->Release(); if (g_dev) g_dev->Release();

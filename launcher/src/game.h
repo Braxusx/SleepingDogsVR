@@ -23,6 +23,8 @@ struct State {
     bool iniExists = false;
     bool needsElevation = false;
     bool outdated = false;        // installed files differ from the ones this launcher carries
+    bool incomplete = false;      // 0.9.0: files of the mod are missing or damaged (antivirus, copied by hand)
+    std::vector<std::string> missing;
     std::string installedVersion;
 };
 

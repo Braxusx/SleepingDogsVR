@@ -134,8 +134,12 @@ static const char* R(XrResult r) {
 }
 #define CHK(call) do { XrResult _r = (call); if (XR_FAILED(_r)) { Log("xr: %s failed: %s", #call, R(_r)); return false; } } while (0)
 
+static wchar_t g_rtUse[1024];   // 149: another installed runtime, chosen by the start-up check because the active one can't be used
+void XrUseRuntime(const wchar_t* json) { wcsncpy(g_rtUse, json, 1023); }
+void VrWaiting(); void VrFailed(const char* what); void VrStarted();   // startup.cpp: tells the player
 static bool ReadRuntimeJson(wchar_t* out, DWORD n) {
     out[0] = 0;
+    if (g_rtUse[0]) { wcsncpy(out, g_rtUse, n - 1); out[n - 1] = 0; return true; }
     if (g_ini) GetPrivateProfileStringW(L"VR", L"XrRuntimeJson", L"", out, n, g_ini);
     if (out[0]) return true;
     DWORD sz = n * sizeof(wchar_t);
@@ -218,16 +222,18 @@ static bool CreateInstance() {
     return true;
 }
 
-static bool g_noHmdLogged;
+static bool g_noHmdLogged, g_noHmd;
 static bool CreateSession() {
     XrSystemGetInfo si = {XR_TYPE_SYSTEM_GET_INFO};
     si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XrResult gr = xrGetSystem(g_inst, &si, &g_sys);
-    if (gr == XR_ERROR_FORM_FACTOR_UNAVAILABLE) {
+    g_noHmd = gr == XR_ERROR_FORM_FACTOR_UNAVAILABLE;
+    if (g_noHmd) {
         if (!g_noHmdLogged) { Log("xr: headset not available yet (connect Virtual Desktop) - retrying"); g_noHmdLogged = true; }
+        VrWaiting();
         return false;
     }
-    if (XR_FAILED(gr)) { Log("xr: xrGetSystem failed: %s", R(gr)); g_failed = true; return false; }
+    if (XR_FAILED(gr)) { Log("xr: xrGetSystem failed: %s", R(gr)); g_failed = true; VrFailed("xrGetSystem"); return false; }
     XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
     xrGetSystemProperties(g_inst, g_sys, &sp);
     Log("xr: system '%s'", sp.systemName);
@@ -289,7 +295,7 @@ static void PollEvents() {
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 XrResult r = xrBeginSession(g_sess, &bi);
                 g_repWant = true;   // 144: a view report for each start of the session
-                g_running = XR_SUCCEEDED(r);
+                g_running = XR_SUCCEEDED(r); if (g_running) VrStarted();
                 Log("xr: xrBeginSession -> %s", R(r));
             } else if (g_state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(g_sess);
@@ -443,15 +449,22 @@ void EyeCheckGrab(int eye, ID3D11DeviceContext* ctx, ID3D11Texture2D* src, bool 
 void XrSubmitEye(int eye, ID3D11DeviceContext* ctx, ID3D11Texture2D* src) {
     if (g_failed || eye < 0 || eye > 1 || !src) return;
     if (!g_inst) {
-        ctx->GetDevice(&g_dev); g_ctx = ctx; g_ctx->AddRef(); DiagSetDevice(g_dev);
-        if (!LoadRuntime() || !CreateInstance()) { g_failed = true; Log("xr: OpenXR disabled for this run"); return; }
+        static ULONGLONG nextInst = 0; static int tries = 0; ULONGLONG now = GetTickCount64();
+        if (now < nextInst) return;
+        nextInst = now + 5000;
+        if (!g_dev) { ctx->GetDevice(&g_dev); g_ctx = ctx; g_ctx->AddRef(); DiagSetDevice(g_dev); }
+        if (!LoadRuntime()) { g_failed = true; Log("xr: OpenXR disabled for this run"); VrFailed("the runtime didn't load"); return; }
+        if (!CreateInstance()) {   // 149: a runtime whose program isn't running yet refuses this: try again for two minutes instead of giving up at once
+            if (g_inst || ++tries >= 24) { g_failed = true; Log("xr: OpenXR disabled for this run"); VrFailed("xrCreateInstance"); } else VrWaiting();
+            return;
+        }
     }
     if (!g_sess) {
         static long long nextTry = 0;
         if (g_frame < nextTry) return;
         nextTry = g_frame + 300;
-        if (!CreateSession()) { if (g_sess) g_failed = true; return; }
-        if (!CreateSwapchains(src)) { g_failed = true; Log("xr: OpenXR disabled for this run"); return; }
+        if (!CreateSession()) { if (g_sess) { g_failed = true; VrFailed("session setup"); } else if (!g_noHmd && !g_failed) { static int refused; if (++refused == 3) VrFailed("no session"); } return; }
+        if (!CreateSwapchains(src)) { g_failed = true; Log("xr: OpenXR disabled for this run"); VrFailed("swapchains"); return; }
     }
     if (!XrActive() || g_copied[eye] || !g_swc[eye]) return;
     D3D11_TEXTURE2D_DESC d; src->GetDesc(&d);

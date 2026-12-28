@@ -1,5 +1,6 @@
 // game.cpp - see game.h
 #include "game.h"
+#include "../../common/vrhelp.h"
 #include "../../common/gameconfig.h"
 #include "zip.h"
 #include "payload_ids.h"
@@ -225,6 +226,22 @@ std::vector<Game> FindGames() {
     return out;
 }
 
+// ---------------------------------------------------------------- the mod's files
+struct PayloadFile { int id; const wchar_t* rel; };
+static const PayloadFile kFiles[] = {
+    { IDR_DINPUT8, L"dinput8.dll" }, { IDR_SPATCH, L"sdvr_spatch.dll" }, { IDR_NGX_DLSS, L"nvngx_dlss.dll" },
+    { IDR_LIC_GPL, L"sdvr_licenses\\SPatch-GPL-3.0.txt" }, { IDR_LIC_SPATCH, L"sdvr_licenses\\SPatch-README.txt" }, { IDR_LIC_NOTICES, L"sdvr_licenses\\NOTICES.txt" }, { IDR_LIC_NVIDIA, L"sdvr_licenses\\NVIDIA-RTX-SDKs-License.txt" },
+};
+static uint64_t PayloadSize(int id) {   // the unpacked size stands in the packed file's header: nothing is unpacked for it
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA); HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    const uint8_t* p = g ? (const uint8_t*)LockResource(g) : nullptr; uint64_t n = 0;
+    if (p && SizeofResource(nullptr, r) >= 13) memcpy(&n, p + 5, 8);
+    return n;
+}
+static uint64_t FileSize(const std::wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA a; return GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a) ? ((uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow) : ~0ull;
+}
+
 // ---------------------------------------------------------------- state
 static const wchar_t* kRecord = L"sdvr_install.txt";
 static const wchar_t* kBackup = L"dinput8.dll.sdvr-backup";
@@ -238,6 +255,8 @@ State Check(const Game& g) {
     bool ours = dll && (hasRec || same || Exists(Join(g.root, L"sdvr.log")));
     s.installed = ours;
     s.outdated = ours && (!same || !SameAsBlob(Join(g.root, L"sdvr_spatch.dll"), Payload(IDR_SPATCH)));
+    if (ours) for (int id : { IDR_SPATCH, IDR_NGX_DLSS }) for (const auto& f : kFiles)   // 0.9.0: gone or cut short
+        if (f.id == id && (FileSize(Join(g.root, f.rel)) == ~0ull || (id == IDR_NGX_DLSS && FileSize(Join(g.root, f.rel)) != PayloadSize(id)))) { s.incomplete = true; s.missing.push_back(Narrow(f.rel)); }
     s.foreignD3d9 = dll && !ours;
     s.backupPresent = Exists(Join(g.root, kBackup));
     s.iniExists = Exists(IniPath(g));
@@ -301,11 +320,6 @@ Runtime ActiveRuntime() {
 }
 
 // ---------------------------------------------------------------- install / uninstall
-struct PayloadFile { int id; const wchar_t* rel; };
-static const PayloadFile kFiles[] = {
-    { IDR_DINPUT8, L"dinput8.dll" }, { IDR_SPATCH, L"sdvr_spatch.dll" }, { IDR_NGX_DLSS, L"nvngx_dlss.dll" },
-    { IDR_LIC_GPL, L"sdvr_licenses\\SPatch-GPL-3.0.txt" }, { IDR_LIC_SPATCH, L"sdvr_licenses\\SPatch-README.txt" }, { IDR_LIC_NOTICES, L"sdvr_licenses\\NOTICES.txt" }, { IDR_LIC_NVIDIA, L"sdvr_licenses\\NVIDIA-RTX-SDKs-License.txt" },
-};
 static void Add(Report& r, char kind, const std::string& text) { r.lines.push_back(std::string(1, kind) + " " + text); Log("%c %s", kind, text.c_str()); if (kind == 'x') r.ok = false; }
 static std::string ErrText(DWORD e) {
     wchar_t* m = nullptr; FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, (LPWSTR)&m, 0, nullptr);
@@ -442,6 +456,7 @@ Report RunOperation(const Game& g, const char* op, bool deleteIni) {
 
 // ---------------------------------------------------------------- launch
 bool Launch(const Game& g, std::string& err) {
+    if (GameRunning()) { err = "Sleeping Dogs is already running."; return false; }
     if (g.store == StoreSteam) {   // through Steam, the way the game is normally started
         Log("launch: steam://rungameid/307690");
         if ((INT_PTR)ShellExecuteW(nullptr, L"open", L"steam://rungameid/307690", nullptr, nullptr, SW_SHOWNORMAL) > 32) return true;
@@ -482,6 +497,10 @@ std::wstring CollectLogs(const Game& g, std::string& err) {
     info += "Game: " + Narrow(g.root) + " (" + StoreName(g.store) + ", exe " + (g.build == BuildSteam ? "supported build" : "unknown") + ")\r\n";
     State s = Check(g);
     info += "Mod installed: " + std::string(s.installed ? "yes " + s.installedVersion : "no") + ", other dinput8.dll: " + (s.foreignD3d9 ? "yes" : "no") + "\r\n";
+    for (const auto& f : kFiles) if (f.id == IDR_DINPUT8 || f.id == IDR_SPATCH || f.id == IDR_NGX_DLSS) {   // 0.9.0
+        uint64_t n = FileSize(Join(g.root, f.rel)); info += "File " + Narrow(f.rel) + ": " + (n == ~0ull ? "MISSING" : std::to_string(n) + " bytes" + (n == PayloadSize(f.id) ? "" : " (this launcher's has " + std::to_string(PayloadSize(f.id)) + ")")) + "\r\n"; }
+    { vrhelp::RuntimeState v = vrhelp::CheckRuntime(IniGet(g, L"XrRuntimeJson", L"")); info += "OpenXR runtime check: " + std::string(v.ok ? "ok" : v.use.json.empty() ? "NONE USABLE" : "active one unusable, the mod uses " + Narrow(v.use.json)) + "\r\n"; }
+    { gamecfg::Result c = gamecfg::Check(GameConfigPath(g), DlssOn(g)); info += "Game settings: " + c.summary + "\r\n"; }
     z.Add("system-info.txt", info.data(), info.size());
     auto addFile = [&](const std::wstring& path, const std::string& nm) { std::string d; if (ReadFileAll(path, d)) z.Add(nm, d.data(), d.size()); };
     if (g.valid) {

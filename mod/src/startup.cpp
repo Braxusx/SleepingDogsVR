@@ -1,4 +1,4 @@
-// SDVR build 148 - start-up check: what would keep VR from starting is told to the player before the game loads, with a Fix button.
+// SDVR build 148 / 149 - start-up check: what would keep VR from starting is told to the player before the game loads, with a Fix button.
 //
 // It runs inside a hook on the game's own settings reader (+0x4ae230: bool Load(Settings*, const char* path), called once, early on
 // the main thread, before the window and the graphics device exist). That gives the very path the game will read (Data\ on Steam,
@@ -14,6 +14,7 @@
 #include "log.h"
 #include "../../common/gameconfig.h"
 #include "../../common/askbox.h"
+#include "../../common/vrhelp.h"
 
 static HMODULE s_self; static std::wstring s_dir, s_ini;
 static const wchar_t* kTitle = L"Sleeping Dogs VR";
@@ -23,44 +24,41 @@ static std::wstring W(const std::string& s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0); std::wstring w((size_t)n, L'\0');
     if (n) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n); return w;
 }
+static bool s_noVr; static volatile LONG s_started, s_boxShown;   // 149
 static void Quit() { Log("startup check: player chose Quit"); LogFlush(); ExitProcess(0); }
+void XrUseRuntime(const wchar_t* json);   // xr.cpp
 
-// ---- the OpenXR runtime: only files are looked at, nothing is loaded. Same order as xr.cpp ReadRuntimeJson.
-static std::string RuntimeProblem(std::wstring& json) {
-    wchar_t b[1024] = L""; const char* from = "sdvr.ini XrRuntimeJson";
-    GetPrivateProfileStringW(L"VR", L"XrRuntimeJson", L"", b, 1024, s_ini.c_str());
-    if (!b[0]) { from = "the XR_RUNTIME_JSON variable"; DWORD n = GetEnvironmentVariableW(L"XR_RUNTIME_JSON", b, 1024); if (!n || n >= 1024) b[0] = 0; }
-    if (!b[0]) { from = "Windows' active OpenXR runtime"; DWORD sz = sizeof b; if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1", L"ActiveRuntime", RRF_RT_REG_SZ, nullptr, b, &sz) != ERROR_SUCCESS) b[0] = 0; }
-    json = b;
-    if (json.empty()) return "No OpenXR runtime is set on this PC.";
-    std::string tail = "\n\nIt comes from " + std::string(from) + ":\n" + gamecfg::Utf8(json), x;
-    if (!gamecfg::FileThere(json)) return "The OpenXR runtime that is set no longer exists." + tail;
-    if (DWORD e = gamecfg::ReadText(json, x)) return "The OpenXR runtime's file can't be read (" + gamecfg::ErrorText(e) + ")." + tail;
-    size_t p = x.find("\"library_path\""); if (p != std::string::npos) p = x.find(':', p); if (p != std::string::npos) p = x.find('"', p);
-    if (p == std::string::npos) return "The OpenXR runtime's file is damaged." + tail;
-    std::string lib; for (++p; p < x.size() && x[p] != '"'; ++p) { if (x[p] == '\\' && p + 1 < x.size()) ++p; lib += x[p] == '/' ? '\\' : x[p]; }
-    std::wstring dll = W(lib); bool abs = dll.size() > 2 && (dll[1] == L':' || (dll[0] == L'\\' && dll[1] == L'\\'));
-    if (!abs) { size_t s = json.find_last_of(L"\\/"); dll = (s == std::wstring::npos ? std::wstring() : json.substr(0, s + 1)) + dll; }
-    HANDLE h = CreateFileW(dll.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError(); if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) return "";   // there, but not ours to read: xr.cpp decides
-        return "Part of the OpenXR runtime is missing:\n" + gamecfg::Utf8(dll) + tail;
-    }
-    BYTE d[4096]; DWORD rd = 0; BOOL ok = ReadFile(h, d, sizeof d, &rd, nullptr); CloseHandle(h);
-    if (ok && rd > 0x40 && d[0] == 'M' && d[1] == 'Z') { DWORD pe; memcpy(&pe, d + 0x3c, 4); WORD m = 0; if (pe + 6 <= rd) memcpy(&m, d + pe + 4, 2); if (m == IMAGE_FILE_MACHINE_I386) return "The OpenXR runtime that is set is the 32-bit one; this game needs the 64-bit one." + tail; }
-    return "";
-}
-static void CheckRuntime() {
-    std::wstring json; std::string bad = RuntimeProblem(json);
-    std::string one = bad.substr(0, bad.find('\n'));
-    Log("startup check: OpenXR runtime %s: %s", json.empty() ? "(none)" : gamecfg::Utf8(json).c_str(), bad.empty() ? "ok" : one.c_str());
-    if (bad.empty()) return;
-    LogFlush();
-    int a = askbox::Ask(nullptr, s_self, kTitle, L"No working OpenXR runtime was found, so VR can't start",
-        W(bad) + L"\n\nOpen the program you use for PC VR (Virtual Desktop, SteamVR or Meta Quest Link), make it the active OpenXR runtime in its settings, then start the game again.",
-        { { BtnStart, L"Start anyway" }, { BtnQuit, L"Quit" } }, BtnQuit, BtnQuit);
+static bool On(const wchar_t* key, int def) { return GetPrivateProfileIntW(L"VR", key, def, s_ini.c_str()) != 0; }
+static std::wstring Ini(const wchar_t* key) { wchar_t b[1024]; GetPrivateProfileStringW(L"VR", key, L"", b, 1024, s_ini.c_str()); return b; }
+
+// ---- 149: the mod's own files (an antivirus program or a copy by hand can lose them)
+static void CheckFiles() {
+    std::wstring list; const bool dlss = On(L"Dlss", 0) && !vrhelp::FileThere(s_dir + L"\\nvngx_dlss.dll"), sp = !vrhelp::FileThere(s_dir + L"\\sdvr_spatch.dll");
+    if (dlss) list += L"\x2022  nvngx_dlss.dll (DLSS won't work, so the picture will be less smooth)\n";
+    if (sp) list += L"\x2022  sdvr_spatch.dll (the built-in game fixes won't work)\n";
+    Log("startup check: mod files %s%s%s", list.empty() ? "ok" : "missing:", dlss ? " nvngx_dlss.dll" : "", sp ? " sdvr_spatch.dll" : "");
+    if (list.empty() || On(L"SkipFileAdvice", 0)) return;
+    LogFlush(); bool skip = false; askbox::Extra x; x.checkText = L"Don't show this again"; x.checked = &skip;
+    int a = askbox::Ask(nullptr, s_self, kTitle, L"Some of the VR mod's files are missing", list + L"\nThe game can still start in VR.\n\nHow to put this right:\n\n" + vrhelp::ReinstallSteps(),
+        { { BtnQuit, L"Quit" }, { BtnStart, L"Start anyway" } }, BtnQuit, BtnQuit, x);
     if (a == BtnQuit) Quit();
-    Log("startup check: player chose Start anyway");
+    Log("startup check: player chose Start anyway"); if (skip) WritePrivateProfileStringW(L"VR", L"SkipFileAdvice", L"1", s_ini.c_str());
+}
+
+// ---- the OpenXR runtime: only files are looked at, nothing is loaded
+static void CheckRuntime() {
+    for (;;) {
+        vrhelp::RuntimeState r = vrhelp::CheckRuntime(Ini(L"XrRuntimeJson"));
+        Log("startup check: OpenXR runtime %s (%s)", r.active.json.empty() ? "(none set)" : xrprobe::N(r.active.json).c_str(), xrprobe::BitsText(r.active.bits));
+        if (r.ok) return;
+        if (!r.use.json.empty()) { XrUseRuntime(r.use.json.c_str()); Log("startup check: that one can't be used; using %s for this game instead", xrprobe::N(r.use.json).c_str()); return; }
+        LogFlush();
+        int a = askbox::Ask(nullptr, s_self, kTitle, L"This PC isn't ready for VR yet",
+            L"The game couldn't find the program that connects your headset to this PC. (It looks for an \"OpenXR runtime\".)\n\nWhat to do:\n\n" + vrhelp::RuntimeSteps(),
+            { { BtnFix, L"Check again" }, { BtnStart, L"Start without VR" }, { BtnQuit, L"Quit" } }, BtnFix, BtnQuit);
+        if (a == BtnQuit) Quit();
+        if (a == BtnStart) { s_noVr = true; Log("startup check: player chose to start without VR"); return; }
+    }
 }
 
 // ---- the game's display settings. Returns true when the file is right (possibly after a fix).
@@ -73,20 +71,18 @@ static bool CheckSettings(const std::wstring& path) {
     LogFlush();
     std::wstring failed;
     for (;;) {
-        std::wstring t;
-        if (r.Required()) for (const auto& i : r.issues) if (i.required) t += L"\x2022  " + W(i.text) + L"\n";
-        std::wstring adv; for (const auto& i : r.issues) if (!i.required) adv += L"\x2022  " + W(i.text) + L"\n";
-        if (!adv.empty()) t += (t.empty() ? L"" : L"\nAlso recommended:\n") + adv;
-        if (r.state == gamecfg::FileMissing) t += L"\nThat is normal when the game has never been started before. Fix creates them with the right values for VR.\n";
-        else t += L"\nFix changes only these settings and keeps a backup of the file.\n";
-        if (!failed.empty()) t += L"\nThe fix didn't work:\n" + failed + L"\n";
-        bool skip = false;
-        int a = askbox::Ask(nullptr, s_self, kTitle, r.Required() ? L"VR can't start with the game's current settings" : L"Some of the game's settings aren't ideal for VR", t,
-            { { BtnFix, failed.empty() ? L"Fix and start" : L"Try again" }, { BtnStart, r.Required() ? L"Start without VR" : L"Start without fixing" }, { BtnQuit, L"Quit" } },
-            BtnFix, BtnQuit, r.Required() ? nullptr : L"Don't ask again about these", &skip);
+        std::wstring t = L"What was found:\n";
+        for (const auto& i : r.issues) t += L"\x2022  " + W(i.text) + L"\n";
+        if (failed.empty()) t += std::wstring(L"\nWhat to do:\n\n1.  Click \"Fix and start the game\". ") +
+            (r.state == gamecfg::FileMissing ? L"The settings are made for you, with the right values for VR." : L"The settings are changed for you, and your old ones are kept as a backup.") +
+            L"\n\n2.  The game then starts by itself. You don't have to press Play again.\n\n3.  Put your headset on.";
+        else t += L"\nThe fix didn't work:\n" + failed;
+        bool skip = false; askbox::Extra x; if (!r.Required()) { x.checkText = L"Don't ask me about these settings again"; x.checked = &skip; }
+        int a = askbox::Ask(nullptr, s_self, kTitle, L"Sleeping Dogs needs a small change for VR", t,
+            { { BtnFix, failed.empty() ? L"Fix and start the game" : L"Try again" }, { BtnStart, r.Required() ? L"Start without VR" : L"Start without fixing" }, { BtnQuit, L"Quit" } }, BtnFix, BtnQuit, x);
         if (a == BtnQuit) Quit();
         if (skip) { BOOL ok = WritePrivateProfileStringW(L"VR", L"SkipSettingsAdvice", L"1", s_ini.c_str()); Log("startup check: SkipSettingsAdvice=1 %s", ok ? "saved" : "could not be saved"); }
-        if (a == BtnStart) { Log("startup check: player chose to start without fixing"); return false; }
+        if (a == BtnStart) { s_noVr |= r.Required(); Log("startup check: player chose to start without fixing"); return false; }
         std::string err, did;
         if (gamecfg::Fix(path, dlss, err, did)) { Log("startup check: player chose Fix and start; file %s and verified", did.c_str()); return true; }
         Log("startup check: fix failed: %s", err.c_str()); LogFlush();
@@ -105,8 +101,8 @@ static bool hkLoad(uint8_t* st, const char* path) {
         std::wstring rel = W(path), full = s_dir + L"\\" + rel; wchar_t cwd[MAX_PATH] = L""; GetCurrentDirectoryW(MAX_PATH, cwd);
         if (rel.size() > 1 && rel[1] == L':') full = rel;
         else if (cwd[0] && _wcsicmp(cwd, s_dir.c_str())) { Log("startup check: the game runs in another folder (%s)", gamecfg::Utf8(cwd).c_str()); std::wstring c = std::wstring(cwd) + L"\\" + rel; if (gamecfg::FileThere(c)) full = c; }
-        good = CheckSettings(full);
-        CheckRuntime();
+        CheckFiles(); good = CheckSettings(full);
+        if (!s_noVr) CheckRuntime();
         LogFlush();
     }
     bool ok = oLoad(st, path);
@@ -128,3 +124,33 @@ void StartupCheckInstall(uintptr_t base, HMODULE self, const wchar_t* dir, const
     MH_STATUS a = MH_CreateHook(t, (void*)hkLoad, (void**)&oLoad); if (a == MH_OK) a = MH_EnableHook(t);
     Log("startup check: %s", a == MH_OK ? "armed" : MH_StatusToString(a));
 }
+
+// ---- 149: the headset isn't there (yet). A box on its own thread, so the game keeps running and trying; it closes itself once VR starts.
+static bool Started() { return s_started != 0; }
+static DWORD WINAPI WaitBox(void* failed) {
+    askbox::Extra x; x.closeWhen = failed ? nullptr : Started; x.info = !failed;
+    vrhelp::RuntimeState r = vrhelp::CheckRuntime(Ini(L"XrRuntimeJson")); const wchar_t* prog = vrhelp::RuntimeProgram(r.ok ? r.active.json : r.use.json);
+    std::wstring p = prog ? prog : L""; int a;
+    if (failed) a = askbox::Ask(nullptr, s_self, kTitle, L"VR couldn't start",
+        L"What to do:\n\n1.  Click \"Quit the game\".\n\n2.  Restart the program that connects your headset" + (prog ? L" (" + p + L")" : p) + L" and connect the headset to this PC.\n\n"
+        L"3.  When you can see your PC in the headset, start the game again.\n\nIf this message comes back, open the Sleeping Dogs VR launcher, go to About and click \"Collect logs\". Send that file with your report.",
+        { { BtnQuit, L"Quit the game" }, { BtnStart, L"Play without VR" } }, BtnQuit, BtnStart, x);
+    else a = askbox::Ask(nullptr, s_self, kTitle, L"Waiting for your headset",
+        L"The game is running, but it can't find your headset yet.\n\nWhat to do:\n\n1.  Turn your headset on and put it on.\n\n2.  " +
+        (prog ? L"In the headset, open " + p + L" and connect to this PC." : std::wstring(L"Connect it to this PC with Virtual Desktop, SteamVR or Meta Quest Link.")) +
+        L" Wait until you can see your PC in the headset.\n\nThat's all. The game goes into VR by itself within a few seconds, and this message closes. You don't have to start the game again.",
+        { { BtnStart, L"Hide this message" }, { BtnQuit, L"Quit the game" } }, BtnStart, BtnStart, x);
+    Log("startup check: %s", a == 0 ? "headset found, message closed" : a == BtnQuit ? "player chose to quit" : "message hidden by the player"); LogFlush();
+    if (a == BtnQuit) TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+static void Show(bool failed) {
+    if (s_started || s_noVr || InterlockedExchange(&s_boxShown, 1)) return;
+    HANDLE t = CreateThread(nullptr, 0, WaitBox, failed ? (void*)1 : nullptr, 0, nullptr); if (t) CloseHandle(t);
+}
+void VrWaiting() {   // render thread, every few seconds
+    static ULONGLONG first; ULONGLONG now = GetTickCount64(); if (!first) first = now;
+    if (now - first >= 4500 && !s_boxShown && !s_started) { Log("startup check: no headset for %llu ms, telling the player", now - first); Show(false); }
+}
+void VrFailed(const char* what) { Log("startup check: VR given up for this start: %s", what); Show(true); }
+void VrStarted() { InterlockedExchange(&s_started, 1); }

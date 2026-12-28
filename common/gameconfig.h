@@ -23,12 +23,12 @@ struct Result {
 struct Want { const char* tag; const char* want; bool required; const char* text; };
 inline const Want* Wants(int& n) {
     static const Want w[] = {
-        { "Stereo3D", "1", true, "The game's Stereo 3D setting is off (the VR mod needs it on)" },
-        { "Fullscreen", "0", false, "The game is set to fullscreen (needs windowed)" },
-        { "VSync", "0", false, "V-Sync is on (needs off)" },
-        { "FPSLimiter", "0", false, "The frame rate limiter is on (needs off)" },
-        { "ResolutionWidth", "1920", false, "The game window isn't 1920 x 1080" },
-        { "ResolutionHeight", "1080", false, "The game window isn't 1920 x 1080" },
+        { "Stereo3D", "1", true, "3D is switched off in the game. VR can't work without it." },
+        { "Fullscreen", "0", false, "The game is set to fullscreen. VR needs it in a window." },
+        { "VSync", "0", false, "V-Sync is on. VR runs best with it off." },
+        { "FPSLimiter", "0", false, "The frame rate limiter is on. That makes VR stutter." },
+        { "ResolutionWidth", "1920", false, "The game's window isn't 1920 x 1080, the size that is best for VR." },
+        { "ResolutionHeight", "1080", false, "The game's window isn't 1920 x 1080, the size that is best for VR." },
     };
     n = (int)(sizeof w / sizeof w[0]); return w;
 }
@@ -102,7 +102,7 @@ inline bool WellFormed(const std::string& x) {   // enough of it for the game to
 // ---- check
 inline Result CheckText(const std::string& x, bool dlssOn) {
     Result r;
-    if (!WellFormed(x)) { r.state = FileDamaged; r.issues.push_back({ true, "The game's display settings file is damaged" }); r.summary = "damaged"; return r; }
+    if (!WellFormed(x)) { r.state = FileDamaged; r.issues.push_back({ true, "The game's display settings file is damaged." }); r.summary = "damaged"; return r; }
     r.state = FileOk;
     int n; const Want* w = Wants(n); std::string v;
     auto note = [&](const char* tag, const std::string& have, const char* want) { r.summary += (r.summary.empty() ? "" : ", ") + std::string(tag) + " " + have + " (needs " + want + ")"; };
@@ -112,13 +112,13 @@ inline Result CheckText(const std::string& x, bool dlssOn) {
         note(w[i].tag, there ? v : std::string("not set"), w[i].want);
         if (r.issues.empty() || r.issues.back().text != w[i].text) r.issues.push_back({ w[i].required, w[i].text });
     }
-    if (dlssOn && XmlGet(x, "AAQuality", v) && v != "0") { note("AAQuality", v, "0"); r.issues.push_back({ false, "The game's own anti-aliasing is on (needs off while DLSS is used)" }); }
+    if (dlssOn && XmlGet(x, "AAQuality", v) && v != "0") { note("AAQuality", v, "0"); r.issues.push_back({ false, "The game's own anti-aliasing is on. DLSS needs it off." }); }
     if (r.summary.empty()) r.summary = "ok";
     return r;
 }
 inline Result Check(const std::wstring& path, bool dlssOn) {
     std::string x; Result r;
-    if (!FileThere(path)) { r.state = FileMissing; r.issues.push_back({ true, "Sleeping Dogs hasn't created its display settings yet" }); r.summary = "missing"; return r; }
+    if (!FileThere(path)) { r.state = FileMissing; r.issues.push_back({ true, "The game has never been started on this PC, so it has no display settings yet. That is normal." }); r.summary = "missing"; return r; }
     if (DWORD e = ReadText(path, x)) { r.state = FileUnreadable; r.issues.push_back({ true, "The game's display settings can't be read: " + ErrorText(e) }); r.summary = "can't be read (" + ErrorText(e) + ")"; return r; }
     return CheckText(x, dlssOn);
 }
